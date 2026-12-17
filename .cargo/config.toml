@@ -1,0 +1,4 @@
+# Not every Windows machine has the Visual C++ runtime, so the build carries
+# it inside the .exe (as snapr's does).
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]
