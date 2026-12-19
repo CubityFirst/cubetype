@@ -43,6 +43,7 @@ dependencies = [
  "embed-resource",
  "miniz_oxide",
  "rune",
+ "rune-update",
  "serde",
  "toml",
  "windows",
@@ -251,6 +252,11 @@ version = "0.1.0"
 source = "git+https://github.com/anomalyco/rune?rev=5ddf09951a2c828fb33f9e4dab145f8a708a73ad#5ddf09951a2c828fb33f9e4dab145f8a708a73ad"
 
 [[package]]
+name = "rune-base64"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/rune?rev=5ddf09951a2c828fb33f9e4dab145f8a708a73ad#5ddf09951a2c828fb33f9e4dab145f8a708a73ad"
+
+[[package]]
 name = "rune-core"
 version = "0.0.1"
 source = "git+https://github.com/anomalyco/rune?rev=5ddf09951a2c828fb33f9e4dab145f8a708a73ad#5ddf09951a2c828fb33f9e4dab145f8a708a73ad"
@@ -403,6 +409,11 @@ dependencies = [
  "rune-window",
  "web-sys",
 ]
+
+[[package]]
+name = "rune-http"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/rune?rev=5ddf09951a2c828fb33f9e4dab145f8a708a73ad#5ddf09951a2c828fb33f9e4dab145f8a708a73ad"
 
 [[package]]
 name = "rune-image"
@@ -565,6 +576,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "rune-sha"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/rune?rev=5ddf09951a2c828fb33f9e4dab145f8a708a73ad#5ddf09951a2c828fb33f9e4dab145f8a708a73ad"
+
+[[package]]
 name = "rune-shape"
 version = "0.0.1"
 source = "git+https://github.com/anomalyco/rune?rev=5ddf09951a2c828fb33f9e4dab145f8a708a73ad#5ddf09951a2c828fb33f9e4dab145f8a708a73ad"
@@ -663,6 +679,21 @@ version = "0.1.0"
 source = "git+https://github.com/anomalyco/rune?rev=5ddf09951a2c828fb33f9e4dab145f8a708a73ad#5ddf09951a2c828fb33f9e4dab145f8a708a73ad"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "rune-update"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=5ddf09951a2c828fb33f9e4dab145f8a708a73ad#5ddf09951a2c828fb33f9e4dab145f8a708a73ad"
+dependencies = [
+ "libc",
+ "rune-base64",
+ "rune-core",
+ "rune-http",
+ "rune-json",
+ "rune-objc",
+ "rune-sha",
+ "rune-win32",
 ]
 
 [[package]]

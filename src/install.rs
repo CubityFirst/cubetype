@@ -155,6 +155,11 @@ pub fn register() -> Result<(), String> {
         ("URLInfoAbout", env!("CARGO_PKG_REPOSITORY").to_string()),
     ];
     let numbers = [("NoModify", 1u32), ("NoRepair", 1), ("EstimatedSize", size_kb)];
+    list(&text, &numbers)
+}
+
+/// Sets values in CubeType's Settings > Apps entry, making it if needed.
+fn list(text: &[(&str, String)], numbers: &[(&str, u32)]) -> Result<(), String> {
     let key = wide(UNINSTALL);
     let set = |name: &str, kind, data: *const u16, bytes: usize| {
         let name = wide(name);
@@ -166,13 +171,26 @@ pub fn register() -> Result<(), String> {
         if err == ERROR_SUCCESS { Ok(()) } else { Err(format!("couldn't list CubeType in Settings > Apps (error {err})")) }
     };
     for (name, value) in text {
-        let value = wide(&value);
+        let value = wide(value);
         set(name, REG_SZ, value.as_ptr(), value.len() * 2)?;
     }
     for (name, value) in numbers {
-        set(name, REG_DWORD, (&raw const value).cast(), 4)?;
+        set(name, REG_DWORD, (&raw const *value).cast(), 4)?;
     }
     Ok(())
+}
+
+/// After an update is swapped into `root`: puts this version, the new one
+/// (Rune's helper is a copy of it), in Settings > Apps, as an update that
+/// installs when CubeType quits isn't started to do it itself. Returns
+/// whether `root` is the install folder, which is the only one listed.
+pub fn relist(root: &Path) -> Result<bool, String> {
+    if !home().is_some_and(|home| same(root, &home)) {
+        return Ok(false);
+    }
+    let size_kb = std::fs::metadata(root.join("cubetype.exe")).map_or(0, |m| (m.len() / 1024) as u32);
+    list(&[("DisplayVersion", env!("CARGO_PKG_VERSION").to_string())], &[("EstimatedSize", size_kb)])?;
+    Ok(true)
 }
 
 /// Takes CubeType out of Settings > Apps.
@@ -241,6 +259,14 @@ pub fn uninstall() -> i32 {
         }
     }
     unregister();
+    if let Some(entries) = home().as_deref().and_then(Path::parent).and_then(|p| std::fs::read_dir(p).ok()) {
+        for entry in entries.flatten() {
+            if updater_leftover(&entry.file_name().to_string_lossy()) {
+                let path = entry.path();
+                let _ = std::fs::remove_dir_all(&path).or_else(|_| std::fs::remove_file(&path));
+            }
+        }
+    }
     if wipe && let Some(dir) = Settings::path().as_deref().and_then(Path::parent) {
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -262,6 +288,18 @@ pub fn uninstall() -> i32 {
         }
     }
     0
+}
+
+/// Whether a name beside the install folder is the updater's: its downloads
+/// (`.CubeType-updates`), and a staged update, old copies or locks (Rune's
+/// `beside`, `.CubeType.<what>`). Anything else there is left alone.
+fn updater_leftover(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    if name == ".cubetype-updates" || name == ".cubetype.install.lock" || name == ".cubetype.stage.lock" {
+        return true;
+    }
+    let Some(what) = name.strip_prefix(".cubetype.") else { return false };
+    ["ready-", "staging-", "old-", "failed-", "repair-"].iter().any(|p| what.starts_with(p))
 }
 
 /// Asks a running CubeType (another process than this one) to quit, closing
@@ -325,4 +363,19 @@ fn deleter(exe: &Path) -> Option<std::process::Command> {
         .current_dir(std::env::temp_dir())
         .creation_flags(CREATE_NO_WINDOW);
     Some(command)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::updater_leftover;
+
+    #[test]
+    fn uninstall_takes_only_the_updaters_files() {
+        for name in [".CubeType-updates", ".CubeType.ready-ab12-40-1", ".CubeType.old-40", ".cubetype.staging-40-2", ".CubeType.install.lock"] {
+            assert!(updater_leftover(name), "{name}");
+        }
+        for name in ["CubeType", ".CubeType.backup", ".CubeType.readme", "Other", ".CubeTypeX.old-1"] {
+            assert!(!updater_leftover(name), "{name}");
+        }
+    }
 }
