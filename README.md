@@ -30,13 +30,22 @@ by hand.
 
 ## Installing
 
-Run `cubetype.exe` and it asks to install itself the first time. Saying
+Download `cubetype.exe` from
+[Releases](https://github.com/CubityFirst/cubetype/releases/latest). Run it
+and it asks to install itself the first time. Saying
 yes moves it to `%LOCALAPPDATA%\Programs\CubeType` (no administrator rights
 needed), adds it to the Start menu, makes it start with Windows and lists it
 in Settings › Apps, which is where you uninstall it. *Install* in its
 settings does the same later, and `cubetype --install` does it from a
 command line, e.g. to install a fresh build over the copy that's running.
 Starting with Windows can be turned off in the settings.
+
+Once installed, CubeType keeps itself up to date: it checks GitHub releases
+half a minute after it starts and every 6 hours, downloads a newer version in
+the background, and installs it when you choose *Restart to update* (in its
+settings, or the tray menu once one's downloaded) or *Quit CubeType* from the
+tray. Releases are signed, and CubeType checks the signature before
+installing. Copies that aren't installed don't update.
 
 ## Building
 
@@ -49,10 +58,24 @@ the version it's built with. Only the parts of Rune the window uses are
 built in, and text goes through Windows' own DirectWrite, which keeps the
 .exe about half the size. Built with `--features tooling`, it can draw the
 window headlessly, e.g. `cargo run --features tooling -- --settings --snap
-out.png --scene recording --settle` (scenes:
-`recording`, `hotkey-taken`, `not-installed`; `--theme light` for light mode). The icon in the .exe is
+out.png --scene recording --settle` (scenes: `recording`, `hotkey-taken`,
+`not-installed`, `update-ready`; `--theme light` for light mode). The icon
+in the .exe is
 drawn by `build.rs` from the same code as the tray icon (`src/icon.rs`).
 
 Windows doesn't let apps type into windows running as administrator unless
 they run as administrator too, so start CubeType that way to type into
 those.
+
+## Releasing
+
+Bump `version` in `Cargo.toml`, run `cargo build` so `Cargo.lock` follows,
+and commit both. Then publish a release tagged `v` plus that version
+(`v0.2.0`). The Release workflow refuses a tag that doesn't match, builds,
+and attaches the exe, a zip of it and `latest.json`, which installed copies
+read to update. It signs `latest.json` with the `CUBETYPE_UPDATE_SIGNING_KEY`
+repository secret, made with Rune's `rune-update-sign keygen`; the public half
+is `PUBLIC_KEY` in `src/update.rs`. Pre-releases get no `latest.json`, and a
+release that has one is never re-signed: to fix a release, publish a new
+version. Don't promote a pre-release to a full release either, as that
+doesn't run the workflow; publish a new version instead.

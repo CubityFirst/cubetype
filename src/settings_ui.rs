@@ -21,12 +21,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW};
 use crate::hotkey::Hotkey;
 use crate::install::{self, Place};
 use crate::settings::{Settings, Speed};
+use crate::update::{self, Action, Status};
 use crate::{autostart, wide};
 
 /// The window's title, which the tray finds it by.
 pub const TITLE: &str = "CubeType settings";
 
-const SIZE: (f32, f32) = (540.0, 416.0);
+const SIZE: (f32, f32) = (540.0, 448.0);
 /// The band at the top the app draws as the titlebar: it drags the window,
 /// and Windows' caption buttons sit over its trailing edge.
 const TITLEBAR_H: f32 = 36.0;
@@ -45,8 +46,13 @@ pub fn run() {
     // The icon `build.rs` puts in the .exe, for the title bar and taskbar.
     rune::set_app_icon_resource(1);
     let live = !rune::is_headless();
-    App::new(AppSpec::<State> {
-        scenes: &[("recording", scene_recording), ("hotkey-taken", scene_hotkey_taken), ("not-installed", scene_not_installed)],
+    let app = App::new(AppSpec::<State> {
+        scenes: &[
+            ("recording", scene_recording),
+            ("hotkey-taken", scene_hotkey_taken),
+            ("not-installed", scene_not_installed),
+            ("update-ready", scene_update_ready),
+        ],
         min_size: Some(SIZE),
         ..AppSpec::without_init(TITLE, SIZE, view)
     })
@@ -64,9 +70,27 @@ pub fn run() {
         if !focused && s.recording {
             s.stop_recording();
         }
-    })
-    .init(move || State::new(live))
-    .run();
+    });
+    if live {
+        watch_updates(app.handle());
+    }
+    app.init(move || State::new(live)).run();
+}
+
+/// Keeps the window's update status as the tray's updater has it
+/// (`update.rs`), checking twice a second while the window's open.
+fn watch_updates(handle: rune::AppHandle<State>) {
+    std::thread::spawn(move || {
+        let mut last = None;
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let now = Status::of_tray();
+            if now != last {
+                last.clone_from(&now);
+                handle.update(move |s: &mut State, _: &mut Tx| s.update = now);
+            }
+        }
+    });
 }
 
 pub struct State {
@@ -82,6 +106,8 @@ pub struct State {
     hotkey_problem: Option<String>,
     /// Why the settings couldn't be read or saved.
     error: Option<String>,
+    /// Where updates stand, from the tray; None when it isn't updating.
+    update: Option<Status>,
     /// False in a headless render, which mustn't save or touch the tray.
     live: bool,
 }
@@ -98,6 +124,7 @@ impl State {
             recording: false,
             hotkey_problem: None,
             error: error.map(|e| format!("settings.toml couldn't be read ({e}), so these are the defaults.")),
+            update: if live { Status::of_tray() } else { None },
             live,
         };
         s.check_hotkey();
@@ -211,7 +238,10 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .items_center()
         .window_drag()
         .child(text("CubeType").key("brand").font(BRAND).color(m.dim));
-    let general = section("general", "GENERAL", &m).child(autostart_row(s, &m)).child(install_row(s, &m));
+    let mut general = section("general", "GENERAL", &m).child(autostart_row(s, &m)).child(install_row(s, &m));
+    if s.installed {
+        general = general.child(update_row(s, &m));
+    }
     let typing = section("typing", "TYPING", &m)
         .child(setting("hotkey", "Hotkey", Some("Types the clipboard where you're typing."), hotkey_editor(s, &m), &m))
         .child(setting(
@@ -250,10 +280,10 @@ fn section(key: &'static str, heading: &'static str, m: &Mono) -> El {
 }
 
 /// One setting: its name, what it does, and its control on the right.
-fn setting(key: &'static str, title: &'static str, detail: Option<&'static str>, control: El, m: &Mono) -> El {
+fn setting(key: &'static str, title: &'static str, detail: Option<&str>, control: El, m: &Mono) -> El {
     let mut words = col().gap(3.0).grow(1.0).shrink().min_w(0.0).child(text(title).font(LABEL).color(m.text));
     if let Some(detail) = detail {
-        words = words.child(text(detail).w_full().wrap().font(SMALL).color(m.dim));
+        words = words.child(text(detail.to_owned()).w_full().wrap().font(SMALL).color(m.dim));
     }
     row().key(key).w_full().min_h(32.0).gap(24.0).items_center().child(words).child(control)
 }
@@ -290,10 +320,33 @@ fn install_row(s: &State, m: &Mono) -> El {
     setting(
         "install",
         "Install CubeType",
-        Some("Copies it to your Programs folder, adds it to the Start menu and starts it with Windows."),
+        Some("Copies it to your Programs folder, adds it to the Start menu, starts it with Windows and keeps it up to date."),
         button,
         m,
     )
+}
+
+/// Where updates stand, with Check for updates or Restart to update, as
+/// keypulse has it. The tray does the updating; this asks it to.
+fn update_row(s: &State, m: &Mono) -> El {
+    let fallback = Status { text: format!("CubeType {}", update::VERSION), action: None };
+    let status = s.update.as_ref().unwrap_or(&fallback);
+    let control = match status.action {
+        Some(action) => button("update/button", action.label(), m, move |s: &mut State| {
+            if !s.live {
+                return;
+            }
+            let (msg, now) = match action {
+                Action::Check => (crate::WM_UPDATE_CHECK, "Checking for updates\u{2026}"),
+                Action::Restart => (crate::WM_UPDATE_RESTART, "Restarting\u{2026}"),
+            };
+            tell_tray(msg, 0);
+            // Until the tray says otherwise.
+            s.update = Some(Status { text: now.to_owned(), action: None });
+        }),
+        None => el(),
+    };
+    setting("update", "Updates", Some(&status.text), control, m)
 }
 
 fn hotkey_editor(s: &State, m: &Mono) -> El {
@@ -571,6 +624,14 @@ fn scene_hotkey_taken(s: &mut State) {
 
 fn scene_not_installed(s: &mut State) {
     s.installed = false;
+}
+
+fn scene_update_ready(s: &mut State) {
+    s.installed = true;
+    s.update = Some(Status {
+        text: "CubeType 0.2.0 is ready \u{b7} installs when you quit from the tray".into(),
+        action: Some(Action::Restart),
+    });
 }
 
 #[cfg(test)]

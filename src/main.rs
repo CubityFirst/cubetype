@@ -13,6 +13,7 @@ mod settings_ui;
 mod shortcut;
 mod tray;
 mod typer;
+mod update;
 
 use std::cell::RefCell;
 use std::ptr::null;
@@ -51,6 +52,12 @@ pub const WM_RELOAD: u32 = WM_APP + 5;
 /// From the settings window: `wparam` 1 to let go of the hotkey while it
 /// records a new one, 0 to take it back.
 pub const WM_PAUSE_HOTKEY: u32 = WM_APP + 6;
+/// From the updater's thread: it has news, for `Updater::poll`.
+const WM_UPDATE: u32 = WM_APP + 7;
+/// From the settings window: check for an update now.
+pub const WM_UPDATE_CHECK: u32 = WM_APP + 8;
+/// From the settings window: quit into the downloaded update.
+pub const WM_UPDATE_RESTART: u32 = WM_APP + 9;
 
 const COUNTDOWN_TIMER: usize = 1;
 /// Checks the settings file for edits.
@@ -83,6 +90,9 @@ struct App {
     /// The hotkey was let go of for the settings window to record one.
     paused: bool,
     taskbar_created: u32,
+    /// Checks GitHub releases for a newer CubeType; only runs in the
+    /// installed copy.
+    updater: update::Updater,
 }
 
 thread_local! {
@@ -286,6 +296,7 @@ impl App {
         tray::Menu {
             busy: !matches!(self.job, Job::Idle),
             countdown: self.settings.countdown,
+            update: self.updater.ready(),
         }
     }
 
@@ -293,16 +304,41 @@ impl App {
         match command {
             Command::Type => self.countdown(),
             Command::Settings => open_settings(&self.tray),
+            Command::Update => {
+                self.updater.restart();
+                self.poll_updates();
+            }
+            // Hands a downloaded update over to be installed once CubeType
+            // has exited.
             Command::Quit => {
-                if let Job::Typing(stop) = &self.job {
-                    stop.store(true, Ordering::Relaxed);
+                if self.updater.quitting() {
+                    close_settings();
                 }
-                // SAFETY: ends the message loop.
-                unsafe { PostQuitMessage(0) };
+                self.quit();
             }
         }
     }
 
+    fn quit(&mut self) {
+        if let Job::Typing(stop) = &self.job {
+            stop.store(true, Ordering::Relaxed);
+        }
+        // SAFETY: ends the message loop.
+        unsafe { PostQuitMessage(0) };
+    }
+
+    /// Picks up what the updater did, shows it to the settings window, and
+    /// quits once Rune's helper is ready to start the new version.
+    fn poll_updates(&mut self) {
+        let handoff = self.updater.poll();
+        self.updater.publish(self.hwnd);
+        if handoff {
+            // It runs from the install folder too, which is about to be
+            // swapped; the new version opens it again (`--updated`).
+            close_settings();
+            self.quit();
+        }
+    }
 }
 
 /// Opens the settings window, in a process of its own, or brings it to the
@@ -314,6 +350,24 @@ fn open_settings(tray: &Tray) {
     let opened = std::env::current_exe().and_then(|exe| std::process::Command::new(exe).arg("--settings").spawn());
     if let Err(e) = opened {
         tray.balloon("Couldn't open the settings", &e.to_string(), true);
+    }
+}
+
+/// Closes the settings window, if it's open, and waits a moment for it to.
+fn close_settings() {
+    let title = wide(settings_ui::TITLE);
+    // SAFETY: FindWindowW with a NUL-terminated title, and posting to the
+    // window it found.
+    let find = || unsafe { FindWindowW(null(), title.as_ptr()) };
+    let open = find();
+    if open.is_null() {
+        return;
+    }
+    // SAFETY: as above.
+    unsafe { PostMessageW(open, WM_CLOSE, 0, 0) };
+    let start = std::time::Instant::now();
+    while !find().is_null() && start.elapsed() < std::time::Duration::from_secs(3) {
+        std::thread::sleep(std::time::Duration::from_millis(50));
     }
 }
 
@@ -378,6 +432,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             with_app(|app| app.pause_hotkey(wparam != 0));
             0
         }
+        WM_UPDATE => {
+            with_app(App::poll_updates);
+            0
+        }
+        WM_UPDATE_CHECK => {
+            with_app(|app| {
+                app.updater.check();
+                app.poll_updates();
+            });
+            0
+        }
+        WM_UPDATE_RESTART => {
+            with_app(|app| app.command(Command::Update));
+            0
+        }
         WM_PROGRESS => {
             with_app(|app| {
                 if matches!(app.job, Job::Typing(_)) {
@@ -391,9 +460,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             with_app(|app| app.finished(outcome));
             0
         }
-        // From `install`, to quit before it's uninstalled or replaced.
+        // From `install`, to quit before it's uninstalled or replaced. Not
+        // the tray's Quit, so it doesn't install a downloaded update.
         WM_CLOSE => {
-            with_app(|app| app.command(Command::Quit));
+            with_app(App::quit);
             0
         }
         WM_SECOND => {
@@ -424,9 +494,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 }
 
 fn main() {
+    update::run_if_asked(); // `--apply-update`: Rune's helper swapping in an update.
     // Just installed, by `install::install`; and the downloaded copy it was
     // moved from, to delete.
-    let (mut installed, mut moved_from) = (false, None);
+    let (mut installed, mut moved_from, mut updated) = (false, None, false);
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -449,10 +520,14 @@ fn main() {
             // What Settings > Apps runs.
             "--uninstall" => std::process::exit(install::uninstall()),
             "--installed" => installed = true,
+            // Started by Rune's helper after Restart to update.
+            "--updated" => updated = true,
             "--moved-from" => moved_from = args.next().map(std::path::PathBuf::from),
             _ => {}
         }
     }
+    // Still the only thread.
+    let ready_dir = update::take_ready_dir();
     let class = wide(CLASS_NAME);
     // SAFETY: plain Win32 calls with valid, NUL-terminated strings.
     unsafe {
@@ -511,6 +586,7 @@ fn main() {
         paused: false,
         // SAFETY: a NUL-terminated string.
         taskbar_created: unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) },
+        updater: update::start(hwnd, WM_UPDATE),
     };
     app.apply_hotkey();
     for e in [listed.err(), finished.err()].into_iter().flatten() {
@@ -535,6 +611,12 @@ fn main() {
     APP.with(|a| *a.borrow_mut() = Some(app));
     // SAFETY: our own window.
     unsafe { SetTimer(hwnd, WATCH_TIMER, 2000, None) };
+    update::signal_ready(ready_dir);
+    // Shows the settings window where updates stand from the start.
+    with_app(App::poll_updates);
+    if updated {
+        with_app(|app| open_settings(&app.tray));
+    }
 
     // SAFETY: the standard message loop.
     unsafe {

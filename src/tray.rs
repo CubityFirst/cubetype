@@ -129,6 +129,8 @@ pub struct Menu {
     /// Typing or counting down, so the first item stops it.
     pub busy: bool,
     pub countdown: u8,
+    /// A downloaded update's version, to restart into.
+    pub update: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,12 +138,15 @@ pub enum Command {
     /// Type the clipboard after the countdown, or stop typing.
     Type,
     Settings,
+    /// Quit into the downloaded update.
+    Update,
     Quit,
 }
 
 const TYPE: usize = 1;
 const SETTINGS: usize = 2;
 const QUIT: usize = 3;
+const UPDATE: usize = 4;
 
 /// Shows the menu at the pointer and returns what was picked.
 pub fn show_menu(hwnd: HWND, menu: &Menu) -> Option<Command> {
@@ -157,6 +162,9 @@ pub fn show_menu(hwnd: HWND, menu: &Menu) -> Option<Command> {
         // In bold: what a left-click does.
         SetMenuDefaultItem(popup, TYPE as u32, 0);
         AppendMenuW(popup, MF_STRING, SETTINGS, wide("Settings\u{2026}").as_ptr());
+        if let Some(version) = &menu.update {
+            AppendMenuW(popup, MF_STRING, UPDATE, wide(&format!("Restart to update to {version}")).as_ptr());
+        }
         AppendMenuW(popup, MF_SEPARATOR, 0, null());
         AppendMenuW(popup, MF_STRING, QUIT, wide("Quit CubeType").as_ptr());
 
@@ -172,6 +180,7 @@ pub fn show_menu(hwnd: HWND, menu: &Menu) -> Option<Command> {
     match cmd {
         TYPE => Some(Command::Type),
         SETTINGS => Some(Command::Settings),
+        UPDATE => Some(Command::Update),
         QUIT => Some(Command::Quit),
         _ => None,
     }

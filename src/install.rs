@@ -155,6 +155,11 @@ pub fn register() -> Result<(), String> {
         ("URLInfoAbout", env!("CARGO_PKG_REPOSITORY").to_string()),
     ];
     let numbers = [("NoModify", 1u32), ("NoRepair", 1), ("EstimatedSize", size_kb)];
+    list(&text, &numbers)
+}
+
+/// Sets values in CubeType's Settings > Apps entry, making it if needed.
+fn list(text: &[(&str, String)], numbers: &[(&str, u32)]) -> Result<(), String> {
     let key = wide(UNINSTALL);
     let set = |name: &str, kind, data: *const u16, bytes: usize| {
         let name = wide(name);
@@ -166,13 +171,26 @@ pub fn register() -> Result<(), String> {
         if err == ERROR_SUCCESS { Ok(()) } else { Err(format!("couldn't list CubeType in Settings > Apps (error {err})")) }
     };
     for (name, value) in text {
-        let value = wide(&value);
+        let value = wide(value);
         set(name, REG_SZ, value.as_ptr(), value.len() * 2)?;
     }
     for (name, value) in numbers {
-        set(name, REG_DWORD, (&raw const value).cast(), 4)?;
+        set(name, REG_DWORD, (&raw const *value).cast(), 4)?;
     }
     Ok(())
+}
+
+/// After an update is swapped into `root`: puts this version, the new one
+/// (Rune's helper is a copy of it), in Settings > Apps, as an update that
+/// installs when CubeType quits isn't started to do it itself. Returns
+/// whether `root` is the install folder, which is the only one listed.
+pub fn relist(root: &Path) -> Result<bool, String> {
+    if !home().is_some_and(|home| same(root, &home)) {
+        return Ok(false);
+    }
+    let size_kb = std::fs::metadata(root.join("cubetype.exe")).map_or(0, |m| (m.len() / 1024) as u32);
+    list(&[("DisplayVersion", env!("CARGO_PKG_VERSION").to_string())], &[("EstimatedSize", size_kb)])?;
+    Ok(true)
 }
 
 /// Takes CubeType out of Settings > Apps.
@@ -241,6 +259,14 @@ pub fn uninstall() -> i32 {
         }
     }
     unregister();
+    // Where the updater downloads to, beside the install folder (Rune's
+    // `default_updates_dir`), and the locks it leaves beside that.
+    if let Some(programs) = home().as_deref().and_then(Path::parent) {
+        let _ = std::fs::remove_dir_all(programs.join(".CubeType-updates"));
+        for lock in [".CubeType.install.lock", ".CubeType.stage.lock"] {
+            let _ = std::fs::remove_file(programs.join(lock));
+        }
+    }
     if wipe && let Some(dir) = Settings::path().as_deref().and_then(Path::parent) {
         let _ = std::fs::remove_dir_all(dir);
     }
