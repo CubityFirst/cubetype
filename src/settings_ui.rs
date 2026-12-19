@@ -55,7 +55,11 @@ pub fn run() {
     .on_key_capture(record)
     // Gives the hotkey back to the tray if the window closes, or loses
     // focus, while recording one, and saves what changed meanwhile.
-    .on_close(|s: &mut State, _| s.stop_recording())
+    .on_close(|s: &mut State, _| {
+        if s.recording {
+            s.stop_recording();
+        }
+    })
     .on_focus(|s: &mut State, focused, _| {
         if !focused && s.recording {
             s.stop_recording();
