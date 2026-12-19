@@ -54,15 +54,13 @@ pub fn run() {
     .centered()
     .on_key_capture(record)
     // Gives the hotkey back to the tray if the window closes, or loses
-    // focus, while recording one.
-    .on_close(|s: &mut State, _| s.set_recording(false))
+    // focus, while recording one, and saves what changed meanwhile.
+    .on_close(|s: &mut State, _| s.stop_recording())
     .on_focus(|s: &mut State, focused, _| {
         if !focused && s.recording {
             s.stop_recording();
         }
     })
-    // After every event: picks up what was typed into the hotkey field.
-    .turn_scope(|_| {}, State::sync_hotkey)
     .init(move || State::new(live))
     .run();
 }
@@ -328,7 +326,9 @@ fn hotkey_editor(s: &State, m: &Mono) -> El {
         .radius(8.0)
         .fill(m.key)
         .border(1.0, if s.hotkey_problem.is_some() { m.glow_edge } else { m.edge })
-        .on_edit(hotkey_edit);
+        .on_edit(hotkey_edit)
+        // Picks up what was typed, in time for this frame.
+        .on_input_change(|s: &mut State, _| s.sync_hotkey());
     row().gap(8.0).items_center().child(input).child(button("hotkey/record", "Record", m, |s: &mut State, tx: &mut Tx| {
         s.set_recording(true);
         // Out of the text field, so the keys come to `record`.

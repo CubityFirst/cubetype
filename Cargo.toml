@@ -9,7 +9,7 @@ repository = "https://github.com/CubityFirst/cubetype"
 # Rune's headless tooling (`--snap`, `--tree`, `--script`), for checking the
 # settings window without opening it. Off by default, as it's most of Rune's
 # size.
-tooling = ["rune/devtools"]
+tooling = ["rune/tooling"]
 
 [dependencies]
 # The settings window. Rune is pre-release: pin a `dev` revision and bump it
