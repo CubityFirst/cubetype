@@ -1,68 +1,107 @@
 //! The settings window, opened from the tray as `cubetype --settings`: its
 //! own process, so the tray stays small while it isn't open. It saves as
 //! you change things, once they're valid, and tells the tray to read them
-//! again. Laid out like snapr's settings: headings over cards of rows, each
-//! a setting's name and what it does, with its control on the right.
+//! again.
+//!
+//! Drawn with Rune in keypulse's look: a monochrome palette that follows the
+//! system's light or dark mode, and a titlebar the window draws itself, in
+//! its own colour, with Windows' caption buttons over its trailing edge.
+//! Each setting is a row: its name and what it does, with its control on
+//! the right.
 
-use eframe::egui::{self, RichText};
+use rune::{
+    App, AppSpec, Color, Cx, Drag, El, Key, KeyEvent, TextEdit, TextStyle, Titlebar, Tx, col, el,
+    oklch, oklcha, row, text, text_input,
+};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW};
 
 use crate::hotkey::Hotkey;
-use crate::settings::{Settings, Speed};
 use crate::install::{self, Place};
-use crate::{autostart, icon, theme, wide};
+use crate::settings::{Settings, Speed};
+use crate::{autostart, wide};
 
+/// The window's title, which the tray finds it by.
 pub const TITLE: &str = "CubeType settings";
 
+const SIZE: (f32, f32) = (540.0, 416.0);
+/// The band at the top the app draws as the titlebar: it drags the window,
+/// and Windows' caption buttons sit over its trailing edge.
+const TITLEBAR_H: f32 = 36.0;
+
+const SMALL: TextStyle = TextStyle::new(11.0, 500.0);
+const BODY: TextStyle = TextStyle::new(12.5, 400.0);
+const LABEL: TextStyle = TextStyle::new(12.0, 500.0);
+const BRAND: TextStyle = TextStyle::new(12.0, 650.0);
+
+/// The countdown slider's range, in seconds, and its width.
+const COUNTDOWN: (u8, u8) = (1, 10);
+const SLIDER_W: f32 = 140.0;
+const THUMB: f32 = 14.0;
+
 pub fn run() {
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title(TITLE)
-            .with_inner_size([480.0, 448.0])
-            .with_resizable(false)
-            .with_maximize_button(false)
-            .with_icon(egui::IconData { rgba: icon::rgba(64, icon::Look::Idle), width: 64, height: 64 }),
-        centered: true,
-        ..Default::default()
-    };
-    let result = eframe::run_native(
-        TITLE,
-        options,
-        Box::new(|cc| {
-            theme::apply(&cc.egui_ctx);
-            Ok(Box::new(Window::new()))
-        }),
-    );
-    if let Err(e) = result {
-        eprintln!("couldn't open the settings: {e}");
-    }
+    // The icon `build.rs` puts in the .exe, for the title bar and taskbar.
+    rune::set_app_icon_resource(1);
+    let live = !rune::is_headless();
+    App::new(AppSpec::<State> {
+        scenes: &[("recording", scene_recording), ("hotkey-taken", scene_hotkey_taken), ("not-installed", scene_not_installed)],
+        min_size: Some(SIZE),
+        ..AppSpec::without_init(TITLE, SIZE, view)
+    })
+    .titlebar(Titlebar::new(TITLEBAR_H))
+    .centered()
+    .on_key_capture(record)
+    // Gives the hotkey back to the tray if the window closes, or loses
+    // focus, while recording one, and saves what changed meanwhile.
+    .on_close(|s: &mut State, _| {
+        if s.recording {
+            s.stop_recording();
+        }
+    })
+    .on_focus(|s: &mut State, focused, _| {
+        if !focused && s.recording {
+            s.stop_recording();
+        }
+    })
+    .init(move || State::new(live))
+    .run();
 }
 
-struct Window {
+pub struct State {
     draft: Settings,
     saved: Settings,
+    hotkey: TextEdit,
     autostart: bool,
+    /// Whether this copy runs from the install folder.
+    installed: bool,
     /// Waiting for a key combination to fill the hotkey in with.
     recording: bool,
-    /// The hotkey text last checked, and why it can't be used, if it can't.
-    checked: String,
+    /// Why the hotkey can't be used, if it can't.
     hotkey_problem: Option<String>,
     /// Why the settings couldn't be read or saved.
     error: Option<String>,
+    /// False in a headless render, which mustn't save or touch the tray.
+    live: bool,
 }
 
-impl Window {
-    fn new() -> Self {
+impl State {
+    fn new(live: bool) -> Self {
         let (settings, error) = Settings::load();
-        Self {
+        let mut s = Self {
+            hotkey: TextEdit::new(settings.hotkey.as_str()),
             draft: settings.clone(),
             saved: settings,
             autostart: autostart::enabled(),
+            installed: install::place() == Place::Home,
             recording: false,
-            checked: String::new(),
             hotkey_problem: None,
             error: error.map(|e| format!("settings.toml couldn't be read ({e}), so these are the defaults.")),
-        }
+            live,
+        };
+        s.check_hotkey();
+        s
     }
 
     fn set_recording(&mut self, on: bool) {
@@ -70,57 +109,34 @@ impl Window {
             self.recording = on;
             // The tray lets go of its hotkey meanwhile, so pressing it comes
             // here rather than typing the clipboard.
-            tell_tray(crate::WM_PAUSE_HOTKEY, usize::from(on));
-        }
-    }
-
-    /// Takes the key presses while recording, before any button sees them,
-    /// and fills the hotkey in with the first combination.
-    fn record(&mut self, ctx: &egui::Context) {
-        if !self.recording {
-            return;
-        }
-        let presses: Vec<(egui::Key, egui::Modifiers)> = ctx.input_mut(|i| {
-            let presses = i
-                .events
-                .iter()
-                .filter_map(|e| match e {
-                    egui::Event::Key { key, physical_key, pressed: true, modifiers, .. } => {
-                        Some((physical_key.unwrap_or(*key), *modifiers))
-                    }
-                    _ => None,
-                })
-                .collect();
-            i.events.retain(|e| !matches!(e, egui::Event::Key { .. } | egui::Event::Text(_)));
-            presses
-        });
-        for (key, mods) in presses {
-            if key == egui::Key::Escape && mods.is_none() {
-                self.set_recording(false);
-                return;
-            }
-            let mut parts = Vec::new();
-            for (on, name) in [(mods.ctrl, "Ctrl"), (mods.alt, "Alt"), (mods.shift, "Shift")] {
-                if on {
-                    parts.push(name);
-                }
-            }
-            parts.push(key.name());
-            if let Ok(h) = Hotkey::parse(&parts.join(" + ")) {
-                self.draft.hotkey = h.to_string();
-                self.set_recording(false);
-                return;
+            if self.live {
+                tell_tray(crate::WM_PAUSE_HOTKEY, usize::from(on));
             }
         }
     }
 
-    /// Checks the hotkey when it's been changed: that it's one, and that
-    /// another app hasn't taken it (the tray's own is left alone).
+    fn stop_recording(&mut self) {
+        self.set_recording(false);
+        self.changed();
+    }
+
+    /// Copies the hotkey field into the draft when it's been edited.
+    fn sync_hotkey(&mut self) {
+        if self.hotkey.text != self.draft.hotkey {
+            self.draft.hotkey = self.hotkey.text.clone();
+            self.changed();
+        }
+    }
+
+    /// After any change: checks the hotkey and saves if it can.
+    fn changed(&mut self) {
+        self.check_hotkey();
+        self.autosave();
+    }
+
+    /// Checks the hotkey: that it's one, and that another app hasn't taken it
+    /// (the tray's own is left alone).
     fn check_hotkey(&mut self) {
-        if self.checked == self.draft.hotkey {
-            return;
-        }
-        self.checked = self.draft.hotkey.clone();
         self.hotkey_problem = match Hotkey::parse(&self.draft.hotkey) {
             Err(e) => Some(e),
             Ok(h) if Hotkey::parse(&self.saved.hotkey).ok() == Some(h) => None,
@@ -131,7 +147,7 @@ impl Window {
 
     /// Saves the draft if it's changed and can be used.
     fn autosave(&mut self) {
-        if self.hotkey_problem.is_some() || self.recording {
+        if self.hotkey_problem.is_some() || self.recording || !self.live {
             return;
         }
         let Ok(h) = Hotkey::parse(&self.draft.hotkey) else { return };
@@ -149,127 +165,384 @@ impl Window {
         }
     }
 
-    /// Whether CubeType's installed, and a button to install it if not.
-    fn install_row(&mut self, ui: &mut egui::Ui) {
-        if install::place() == Place::Home {
-            row(ui, "install", "Installed", Some("Uninstall it from Windows' Settings \u{203a} Apps."), |_| {});
-            return;
-        }
-        let note = "Copies it to your Programs folder, adds it to the Start menu and starts it with Windows.";
-        row(ui, "install", "Install CubeType", Some(note), |ui| {
-            if ui.button("Install").clicked() {
-                match install::install() {
-                    // The installed copy takes over the tray and says so.
-                    Ok(()) => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
-                    Err(e) => self.error = Some(e),
-                }
-            }
-        });
-    }
-
-    fn hotkey_editor(&mut self, ui: &mut egui::Ui) {
-        if self.recording {
-            ui.add(egui::Button::new("Press a key combination\u{2026}").selected(true));
-            if ui.button("Cancel").clicked() {
-                self.set_recording(false);
-            }
-            return;
-        }
-        ui.add(
-            egui::TextEdit::singleline(&mut self.draft.hotkey)
-                .margin(theme::FIELD_MARGIN)
-                .desired_width(150.0),
-        );
-        if ui.button("Record").clicked() {
-            self.set_recording(true);
+    fn set_countdown(&mut self, n: i32) {
+        let n = n.clamp(i32::from(COUNTDOWN.0), i32::from(COUNTDOWN.1)) as u8;
+        if n != self.draft.countdown {
+            self.draft.countdown = n;
+            self.changed();
         }
     }
 }
 
-impl eframe::App for Window {
-    /// The panel's colour, for anywhere it isn't drawn yet: as the window
-    /// opens, say.
-    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
-        visuals.panel_fill.to_normalized_gamma_f32()
+/// Takes the key presses while recording, before anything else sees them,
+/// and fills the hotkey in with the first combination.
+fn record(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
+    if !s.recording {
+        return false;
     }
+    let m = e.mods;
+    if e.key == Key::Escape && !(m.ctrl || m.alt || m.shift || m.logo) {
+        s.stop_recording();
+        return true;
+    }
+    let Some(vk) = virtual_key(&e.key, tx.key_base()) else { return true };
+    let mut mods = 0;
+    for (on, flag) in [(m.ctrl, MOD_CONTROL), (m.alt, MOD_ALT), (m.shift, MOD_SHIFT), (m.logo, MOD_WIN)] {
+        if on {
+            mods |= flag;
+        }
+    }
+    // Through its name and back, to check it's one a hotkey can be.
+    let Ok(h) = Hotkey::parse(&Hotkey { mods, vk }.to_string()) else { return true };
+    s.draft.hotkey = h.to_string();
+    s.hotkey = TextEdit::new(s.draft.hotkey.as_str());
+    s.stop_recording();
+    true
+}
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.record(ui.ctx());
-        let p = theme::palette(ui);
-        egui::Frame::central_panel(ui.style())
-            .inner_margin(egui::Margin::symmetric(20, 18))
-            .show(ui, |ui| {
-                // Down to the bottom of the window, so it's the panel's
-                // colour all the way.
-                ui.set_min_height(ui.available_height());
-                heading(ui, "General");
-                card(ui, |ui| {
-                    row(ui, "autostart", "Start with Windows", None, |ui| {
-                        let mut on = self.autostart;
-                        if theme::switch(ui, &mut on, "").changed() {
-                            match autostart::set(on) {
-                                Ok(()) => self.autostart = on,
-                                Err(e) => self.error = Some(e),
-                            }
-                        }
-                    });
-                    self.install_row(ui);
-                });
+fn view(s: &State, cx: &mut Cx<State>) -> El {
+    let m = Mono::new(cx.system_dark());
+    cx.caption_color(m.text);
+    let titlebar = row()
+        .key("titlebar")
+        .w_full()
+        .h(TITLEBAR_H)
+        .px(28.0)
+        .items_center()
+        .window_drag()
+        .child(text("CubeType").key("brand").font(BRAND).color(m.dim));
+    let general = section("general", "GENERAL", &m).child(autostart_row(s, &m)).child(install_row(s, &m));
+    let typing = section("typing", "TYPING", &m)
+        .child(setting("hotkey", "Hotkey", Some("Types the clipboard where you're typing."), hotkey_editor(s, &m), &m))
+        .child(setting(
+            "speed",
+            "Speed",
+            Some("Slow suits remote desktops and virtual machines that drop keys."),
+            speed_picker(s, &m),
+            &m,
+        ))
+        .child(setting(
+            "countdown",
+            "Countdown",
+            Some("How long a click on the tray icon waits for you to click where the text goes."),
+            countdown_slider(s, &m),
+            &m,
+        ));
+    let mut content = col()
+        .key("content")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .px(28.0)
+        .pt(4.0)
+        .pb(22.0)
+        .child(col().w_full().gap(24.0).child(general).child(typing));
+    // A problem, when there is one, at the bottom.
+    if let Some(message) = message_row(s, &m) {
+        content = content.child(el().grow(1.0).min_h(12.0)).child(message);
+    }
+    col().key("root").w_full().h_full().fill(m.bg).child(titlebar).child(content)
+}
 
-                heading(ui, "Typing");
-                card(ui, |ui| {
-                    row(ui, "hotkey", "Hotkey", Some("Types the clipboard where you're typing."), |ui| {
-                        self.hotkey_editor(ui)
-                    });
-                    self.check_hotkey();
-                    if let Some(problem) = self.hotkey_problem.clone() {
-                        row(ui, "hotkey-problem", RichText::new(problem).color(p.danger), None, |_| {});
-                    }
-                    row(
-                        ui,
-                        "speed",
-                        "Speed",
-                        Some("Slow suits remote desktops and virtual machines that drop keys."),
-                        |ui| {
-                            theme::segmented(ui, |ui| {
-                                for speed in Speed::ALL {
-                                    ui.selectable_value(&mut self.draft.speed, speed, speed.label());
-                                }
-                            });
-                        },
-                    );
-                    row(
-                        ui,
-                        "countdown",
-                        "Countdown",
-                        Some("How long a click on the tray icon waits for you to click where the text goes."),
-                        |ui| {
-                            theme::slider(
-                                ui,
-                                egui::Slider::new(&mut self.draft.countdown, 1..=10).suffix(" s"),
-                                "10 s",
-                            );
-                        },
-                    );
-                });
+/// A heading over a group of settings.
+fn section(key: &'static str, heading: &'static str, m: &Mono) -> El {
+    col().key(key).w_full().gap(12.0).child(text(heading).font(SMALL).color(m.dim))
+}
 
-                ui.add_space(14.0);
-                match &self.error {
-                    Some(e) => ui.label(RichText::new(e).color(p.danger)),
-                    None => ui.label(
-                        RichText::new("Changes are saved as you make them. Esc stops typing.")
-                            .size(11.5)
-                            .color(p.text_weak),
-                    ),
-                };
-            });
-        self.autosave();
+/// One setting: its name, what it does, and its control on the right.
+fn setting(key: &'static str, title: &'static str, detail: Option<&'static str>, control: El, m: &Mono) -> El {
+    let mut words = col().gap(3.0).grow(1.0).shrink().min_w(0.0).child(text(title).font(LABEL).color(m.text));
+    if let Some(detail) = detail {
+        words = words.child(text(detail).w_full().wrap().font(SMALL).color(m.dim));
+    }
+    row().key(key).w_full().min_h(32.0).gap(24.0).items_center().child(words).child(control)
+}
+
+fn autostart_row(s: &State, m: &Mono) -> El {
+    let switch = switch("autostart/switch", "Start with Windows", s.autostart, m, |s: &mut State| {
+        if !s.live {
+            return;
+        }
+        let on = !s.autostart;
+        match autostart::set(on) {
+            Ok(()) => s.autostart = on,
+            Err(e) => s.error = Some(e),
+        }
+    });
+    setting("autostart", "Start with Windows", Some("Runs CubeType in the tray when you sign in."), switch, m)
+}
+
+/// Whether CubeType's installed, and a button to install it if not.
+fn install_row(s: &State, m: &Mono) -> El {
+    if s.installed {
+        return setting("install", "Installed", Some("Uninstall it from Windows Settings \u{203a} Apps."), el(), m);
+    }
+    let button = button("install/button", "Install", m, |s: &mut State, tx: &mut Tx| {
+        if !s.live {
+            return;
+        }
+        match install::install() {
+            // The installed copy takes over the tray and says so.
+            Ok(()) => tx.close_window(),
+            Err(e) => s.error = Some(e),
+        }
+    });
+    setting(
+        "install",
+        "Install CubeType",
+        Some("Copies it to your Programs folder, adds it to the Start menu and starts it with Windows."),
+        button,
+        m,
+    )
+}
+
+fn hotkey_editor(s: &State, m: &Mono) -> El {
+    if s.recording {
+        return row()
+            .gap(8.0)
+            .items_center()
+            .child(
+                row()
+                    .key("hotkey/recording")
+                    .role("status")
+                    .label("Press a key combination")
+                    .w(150.0)
+                    .h(32.0)
+                    .px(10.0)
+                    .items_center()
+                    .radius(8.0)
+                    .fill(m.key)
+                    .border(1.0, m.glow_edge)
+                    .child(text("Press a key\u{2026}").font(BODY).color(m.text)),
+            )
+            .child(button("hotkey/cancel", "Cancel", m, |s: &mut State| s.stop_recording()));
+    }
+    let input = text_input(&s.hotkey, BODY)
+        .single_line()
+        .align_y(rune::Align::Center)
+        .key("hotkey/input")
+        .label("Hotkey")
+        .placeholder(crate::settings::DEFAULT_HOTKEY, m.label)
+        .color(m.text)
+        .w(150.0)
+        .h(32.0)
+        .px(10.0)
+        .radius(8.0)
+        .fill(m.key)
+        .border(1.0, if s.hotkey_problem.is_some() { m.glow_edge } else { m.edge })
+        .on_edit(hotkey_edit)
+        // Picks up what was typed, in time for this frame.
+        .on_input_change(|s: &mut State, _| s.sync_hotkey());
+    row().gap(8.0).items_center().child(input).child(button("hotkey/record", "Record", m, |s: &mut State, tx: &mut Tx| {
+        s.set_recording(true);
+        // Out of the text field, so the keys come to `record`.
+        tx.blur();
+    }))
+}
+
+fn hotkey_edit(s: &mut State) -> &mut TextEdit {
+    &mut s.hotkey
+}
+
+/// Slow, Normal or Fast, as keypulse's range picker: a strip of tabs.
+fn speed_picker(s: &State, m: &Mono) -> El {
+    let mut strip = row().key("speed/picker").role("tablist").label("Speed").gap(2.0).items_center();
+    for speed in Speed::ALL {
+        let key = match speed {
+            Speed::Slow => "speed/slow",
+            Speed::Normal => "speed/normal",
+            Speed::Fast => "speed/fast",
+        };
+        strip = strip.child(tab(key, speed.label(), s.draft.speed == speed, m, move |s: &mut State| {
+            if s.draft.speed != speed {
+                s.draft.speed = speed;
+                s.changed();
+            }
+        }));
+    }
+    strip
+}
+
+/// The countdown, 1 to 10 seconds: a thin track like keypulse's push
+/// progress bar, with a knob to drag, and arrow keys while it's focused.
+fn countdown_slider(s: &State, m: &Mono) -> El {
+    let (lo, hi) = COUNTDOWN;
+    let n = s.draft.countdown.clamp(lo, hi);
+    let frac = f32::from(n - lo) / f32::from(hi - lo);
+    let travel = SLIDER_W - THUMB;
+    let track_y = (20.0 - 3.0) / 2.0;
+    let slider = el()
+        .key("countdown/slider")
+        .role("slider")
+        .label("Countdown")
+        .range_value(f64::from(n), f64::from(lo), f64::from(hi))
+        .focusable(true)
+        .size(SLIDER_W, 20.0)
+        .on_drag(move |s: &mut State, d: &mut Drag, _: &mut Tx| {
+            let at = ((d.x - THUMB / 2.0) / travel).clamp(0.0, 1.0);
+            s.set_countdown(i32::from(lo) + (at * f32::from(hi - lo)).round() as i32);
+        })
+        .on_step(|s: &mut State, delta, _| {
+            let n = i32::from(s.draft.countdown) + delta;
+            s.set_countdown(n);
+        })
+        .on_step_limit(|s: &mut State, end, _| s.set_countdown(if end { i32::from(COUNTDOWN.1) } else { i32::from(COUNTDOWN.0) }))
+        .child(el().absolute(THUMB / 2.0, track_y).size(travel, 3.0).radius(1.5).fill(m.track))
+        .child(el().absolute(THUMB / 2.0, track_y).size(travel * frac, 3.0).radius(1.5).fill(m.text))
+        .child(el().key("countdown/thumb").absolute(travel * frac, 3.0).size(THUMB, THUMB).radius(THUMB / 2.0).fill(m.text).border(2.0, m.bg));
+    row()
+        .gap(12.0)
+        .items_center()
+        .child(slider)
+        .child(el().w(30.0).child(text(format!("{n} s")).key("countdown/value").font(LABEL).color(m.text)))
+}
+
+/// Why the hotkey can't be used, or the settings couldn't be read or saved.
+fn message_row(s: &State, m: &Mono) -> Option<El> {
+    let message = s.error.as_ref().or(s.hotkey_problem.as_ref())?;
+    Some(row().key("message").items_center().min_h(20.0).child(text(message.clone()).key("message/text").w_full().wrap().font(BODY).color(m.text)))
+}
+
+// Keypulse's controls.
+
+/// The monochrome palette, as keypulse's.
+#[derive(Clone, Copy)]
+struct Mono {
+    bg: Color,
+    key: Color,
+    key_hover: Color,
+    edge: Color,
+    label: Color,
+    text: Color,
+    dim: Color,
+    track: Color,
+    glow_edge: Color,
+}
+
+impl Mono {
+    fn new(dark: bool) -> Self {
+        if dark {
+            Self {
+                bg: oklch(0.145, 0.0, 0.0),
+                key: oklch(0.19, 0.0, 0.0),
+                key_hover: oklch(0.22, 0.0, 0.0),
+                edge: oklcha(1.0, 0.0, 0.0, 0.07),
+                label: oklch(0.52, 0.0, 0.0),
+                text: oklch(0.94, 0.0, 0.0),
+                dim: oklch(0.58, 0.0, 0.0),
+                track: oklcha(1.0, 0.0, 0.0, 0.08),
+                glow_edge: oklcha(1.0, 0.0, 0.0, 0.70),
+            }
+        } else {
+            Self {
+                bg: oklch(0.975, 0.0, 0.0),
+                key: oklch(1.0, 0.0, 0.0),
+                key_hover: oklch(0.96, 0.0, 0.0),
+                edge: oklcha(0.0, 0.0, 0.0, 0.11),
+                label: oklch(0.55, 0.0, 0.0),
+                text: oklch(0.18, 0.0, 0.0),
+                dim: oklch(0.5, 0.0, 0.0),
+                track: oklcha(0.0, 0.0, 0.0, 0.08),
+                glow_edge: oklcha(0.0, 0.0, 0.0, 0.65),
+            }
+        }
     }
 }
 
-impl Drop for Window {
-    fn drop(&mut self) {
-        self.set_recording(false);
+fn button<M>(key: &'static str, label: &'static str, m: &Mono, on_press: impl rune::IntoPressHandler<M>) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .h(32.0)
+        .px(14.0)
+        .center()
+        .radius(8.0)
+        .fill(m.key)
+        .border(1.0, m.edge)
+        .hover_fill(m.key_hover)
+        .on_press(on_press)
+        .child(text(label).font(LABEL).color(m.text))
+}
+
+/// One tab in a tab strip; `on` is the selected one.
+fn tab<M>(key: &'static str, label: &'static str, on: bool, m: &Mono, on_press: impl rune::IntoPressHandler<M>) -> El {
+    let tab = row()
+        .key(key)
+        .role("tab")
+        .label(label)
+        .checked(on)
+        .focusable(true)
+        .h(26.0)
+        .px(10.0)
+        .center()
+        .radius(6.0)
+        .border(1.0, if on { m.edge } else { Color::TRANSPARENT })
+        .hover_fill(m.key_hover)
+        .on_press(on_press)
+        .child(text(label).font(LABEL).color(if on { m.text } else { m.dim }));
+    if on { tab.fill(m.key) } else { tab }
+}
+
+/// An on/off switch.
+fn switch(key: &'static str, label: &'static str, on: bool, m: &Mono, on_press: impl Fn(&mut State) + 'static) -> El {
+    el()
+        .key(key)
+        .role("switch")
+        .label(label)
+        .checked(on)
+        .focusable(true)
+        .size(36.0, 20.0)
+        .radius(10.0)
+        .fill(if on { m.text } else { m.track })
+        .border(1.0, m.edge)
+        .on_press(on_press)
+        .child(el().absolute(if on { 18.0 } else { 3.0 }, 3.0).size(14.0, 14.0).radius(7.0).fill(if on { m.bg } else { m.dim }))
+}
+
+/// The virtual-key code of a key Rune reports. Characters go by the key's
+/// unshifted character (`base`), as `Shift + 1` arrives as "!"; failing
+/// that, by the key that's down, since hotkeys are by key, not character.
+fn virtual_key(key: &Key, base: Option<char>) -> Option<u16> {
+    let named = match key {
+        Key::Escape | Key::Modifier { .. } => return None,
+        Key::Enter => Some(0x0d),
+        Key::Tab => Some(0x09),
+        Key::Insert => Some(0x2d),
+        Key::Delete => Some(0x2e),
+        Key::Home => Some(0x24),
+        Key::End => Some(0x23),
+        Key::PageUp => Some(0x21),
+        Key::PageDown => Some(0x22),
+        Key::Pause => Some(0x13),
+        Key::ScrollLock => Some(0x91),
+        Key::Function(n @ 1..=24) => Some(0x6f + u16::from(*n)),
+        Key::Text(t) => character(base.or_else(|| single(t))),
+        Key::Command(c) => character(base.or(Some(*c))),
+        _ => None,
+    };
+    named.or_else(|| {
+        // Any key but the mouse buttons and the modifiers.
+        (0x08..0xff).find(|vk| {
+            !matches!(vk, 0x10..=0x12 | 0x1b | 0x5b | 0x5c | 0xa0..=0xa5)
+                // SAFETY: a plain query.
+                && unsafe { GetAsyncKeyState(i32::from(*vk)) } as u16 & 0x8000 != 0
+        })
+    })
+}
+
+fn single(t: &str) -> Option<char> {
+    let mut chars = t.chars();
+    chars.next().filter(|_| chars.next().is_none())
+}
+
+/// The key for a letter, digit or space.
+fn character(c: Option<char>) -> Option<u16> {
+    match c? {
+        ' ' => Some(0x20),
+        c if c.is_ascii_alphanumeric() => Some(u16::from(c.to_ascii_uppercase() as u8)),
+        _ => None,
     }
 }
 
@@ -284,100 +557,33 @@ fn tell_tray(msg: u32, wparam: usize) {
     }
 }
 
-/// The title over a card, as snapr's settings have them.
-fn heading(ui: &mut egui::Ui, title: &str) {
-    let p = theme::palette(ui);
-    // Space from what's above, not from the top of the page.
-    if ui.cursor().top() > ui.min_rect().top() + 0.5 {
-        ui.add_space(18.0);
-    }
-    ui.label(RichText::new(title.to_uppercase()).size(11.0).strong().color(p.text_weak));
-    ui.add_space(2.0);
+// Scenes for headless renders (`cubetype --settings --snap out.png --scene recording`).
+
+fn scene_recording(s: &mut State) {
+    s.recording = true;
 }
 
-/// A card of [`row`]s, divided by lines.
-fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
-    let p = theme::palette(ui);
-    egui::Frame::new()
-        .fill(p.card)
-        .stroke(egui::Stroke::new(1.0, p.divider))
-        .corner_radius(8)
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 0.0;
-            let top = ui.cursor().top();
-            ui.data_mut(|d| d.insert_temp(group_top_id(), top));
-            add(ui);
-        });
+fn scene_hotkey_taken(s: &mut State) {
+    s.hotkey = TextEdit::new("Ctrl + Alt + Delete");
+    s.draft.hotkey = s.hotkey.text.clone();
+    s.hotkey_problem = Some("Ctrl + Alt + Delete is taken by another app.".into());
 }
 
-/// Where the card being laid out starts, so its first row knows it's first.
-fn group_top_id() -> egui::Id {
-    egui::Id::new("settings-group-top")
+fn scene_not_installed(s: &mut State) {
+    s.installed = false;
 }
 
-/// A row of a [`card`]: the setting's name, with what it does under it if
-/// there's a `note`, and its control on the right. `key` tells rows apart.
-fn row(
-    ui: &mut egui::Ui,
-    key: &str,
-    title: impl Into<egui::WidgetText>,
-    note: Option<&str>,
-    control: impl FnOnce(&mut egui::Ui),
-) {
-    use egui::{Align, Layout, Rect, TextStyle, TextWrapMode, UiBuilder, Vec2, WidgetText, pos2, vec2};
-    const PAD: Vec2 = vec2(14.0, 9.0);
-    const GAP: f32 = 16.0;
-    let p = theme::palette(ui);
-    let full = ui.available_rect_before_wrap();
-    let top = ui.cursor().top();
-    let (left, right) = (full.left() + PAD.x, full.right() - PAD.x);
-    let width = right - left;
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    // The control is put at the right once its size is known: the first
-    // time it's laid out after the text and measured, and that pass is
-    // thrown away for another.
-    let id = ui.id().with(("settings-row", key));
-    let measured: Option<Vec2> = ui.data(|d| d.get_temp(id));
-    let control_size = measured.unwrap_or(Vec2::ZERO);
-
-    let wrap = (width - control_size.x - GAP).max(80.0);
-    let title: WidgetText = title.into();
-    let title = title.into_galley(ui, Some(TextWrapMode::Wrap), wrap, TextStyle::Body);
-    let note = note.map(|n| {
-        WidgetText::from(RichText::new(n).size(11.5).color(p.text_weak))
-            .into_galley(ui, Some(TextWrapMode::Wrap), wrap, TextStyle::Body)
-    });
-    let text_height = title.size().y + note.as_ref().map_or(0.0, |n| n.size().y + 2.0);
-    let height = text_height.max(control_size.y).max(ui.spacing().interact_size.y);
-    let rect = Rect::from_min_max(pos2(full.left(), top), pos2(full.right(), top + height + 2.0 * PAD.y));
-    let inner = rect.shrink2(vec2(0.0, PAD.y));
-
-    let text_width = title.size().x.max(note.as_ref().map_or(0.0, |n| n.size().x));
-    let control_left = match measured {
-        Some(size) => right - size.x - 1.0,
-        None => left + text_width + GAP,
-    };
-    let control_rect = Rect::from_min_max(pos2(control_left, inner.top()), pos2(right, inner.bottom()));
-    let mut child = ui.new_child(UiBuilder::new().max_rect(control_rect).layout(Layout::left_to_right(Align::Center)));
-    control(&mut child);
-    let size = child.min_rect().size();
-    if measured.is_none_or(|m| (m - size).length() > 0.5) {
-        ui.data_mut(|d| d.insert_temp(id, size));
-        ui.ctx().request_discard("settings row measured");
+    #[test]
+    fn names_keys() {
+        assert_eq!(virtual_key(&Key::Text("v".into()), Some('v')), Some(u16::from(b'V')));
+        // Shift + 7 types "&", but it's the 7 key.
+        assert_eq!(virtual_key(&Key::Text("&".into()), Some('7')), Some(u16::from(b'7')));
+        assert_eq!(virtual_key(&Key::Function(12), None), Some(0x7b));
+        assert_eq!(virtual_key(&Key::PageUp, None), Some(0x21));
+        assert_eq!(virtual_key(&Key::Escape, None), None);
     }
-
-    // The line between it and the row above, unless it's the first.
-    let first = ui.data(|d| d.get_temp::<f32>(group_top_id())).is_some_and(|t| rect.top() <= t + 0.5);
-    if !first {
-        ui.painter().hline(rect.x_range(), rect.top(), egui::Stroke::new(1.0, p.divider));
-    }
-    let y = inner.center().y - text_height / 2.0;
-    let text_color = if ui.is_enabled() { p.text } else { p.text_weak };
-    let below = y + title.size().y + 2.0;
-    ui.painter().galley(pos2(left, y), title, text_color);
-    if let Some(note) = note {
-        ui.painter().galley(pos2(left, below), note, p.text_weak);
-    }
-    ui.advance_cursor_after_rect(rect);
 }

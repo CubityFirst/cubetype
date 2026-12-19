@@ -1,0 +1,4 @@
+# Rune needs a newer Rust than some machines have; this is the version
+# keypulse builds it with.
+[toolchain]
+channel = "1.99.1"

@@ -5,8 +5,28 @@ edition = "2024"
 description = "Windows tray app that types out the clipboard, for boxes that won't take a paste."
 repository = "https://github.com/CubityFirst/cubetype"
 
+[features]
+# Rune's headless tooling (`--snap`, `--tree`, `--script`), for checking the
+# settings window without opening it. Off by default, as it's most of Rune's
+# size.
+tooling = ["rune/tooling"]
+
 [dependencies]
-eframe = { version = "0.36", default-features = false, features = ["glow", "default_fonts"] }
+# The settings window. Rune is pre-release: pin a `dev` revision and bump it
+# deliberately (keypulse is on the same one). Only what the window uses:
+# - accessibility: screen readers, through UI Automation
+# - cpu-boot: paints before the GPU's ready, and without one (VMs, RDP)
+# - text-edit: the hotkey field
+# - text-system: Windows' own text (DirectWrite, Segoe UI) rather than Rune's
+#   cross-platform text stack and bundled Inter, which is ~5 MB more
+# - uber-shaders: rounded corners and borders on the GPU
+rune = { git = "https://github.com/anomalyco/rune", rev = "5ddf09951a2c828fb33f9e4dab145f8a708a73ad", default-features = false, features = [
+    "accessibility",
+    "cpu-boot",
+    "text-edit",
+    "text-system",
+    "uber-shaders",
+] }
 serde = { version = "1.0.229", features = ["derive"] }
 toml = "1.1.6"
 windows = { version = "0.62", features = ["Win32_System_Com", "Win32_UI_Shell"] }

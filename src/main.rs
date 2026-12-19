@@ -11,7 +11,6 @@ mod install;
 mod settings;
 mod settings_ui;
 mod shortcut;
-mod theme;
 mod tray;
 mod typer;
 
@@ -432,7 +431,9 @@ fn main() {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--settings" => {
-                if !focus_settings() {
+                // A headless render (`--snap`, `--tree`) draws its own copy
+                // even while the real one is open.
+                if rune::is_headless() || !focus_settings() {
                     settings_ui::run();
                 }
                 return;
