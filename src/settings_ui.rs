@@ -336,13 +336,12 @@ fn update_row(s: &State, m: &Mono) -> El {
             if !s.live {
                 return;
             }
-            let (msg, now) = match action {
-                Action::Check => (crate::WM_UPDATE_CHECK, "Checking for updates\u{2026}"),
-                Action::Restart => (crate::WM_UPDATE_RESTART, "Restarting\u{2026}"),
+            let msg = match action {
+                Action::Check => crate::WM_UPDATE_CHECK,
+                Action::Restart => crate::WM_UPDATE_RESTART,
             };
+            // The tray's status comes back through `watch_updates`.
             tell_tray(msg, 0);
-            // Until the tray says otherwise.
-            s.update = Some(Status { text: now.to_owned(), action: None });
         }),
         None => el(),
     };

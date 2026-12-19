@@ -259,12 +259,12 @@ pub fn uninstall() -> i32 {
         }
     }
     unregister();
-    // Where the updater downloads to, beside the install folder (Rune's
-    // `default_updates_dir`), and the locks it leaves beside that.
-    if let Some(programs) = home().as_deref().and_then(Path::parent) {
-        let _ = std::fs::remove_dir_all(programs.join(".CubeType-updates"));
-        for lock in [".CubeType.install.lock", ".CubeType.stage.lock"] {
-            let _ = std::fs::remove_file(programs.join(lock));
+    if let Some(entries) = home().as_deref().and_then(Path::parent).and_then(|p| std::fs::read_dir(p).ok()) {
+        for entry in entries.flatten() {
+            if updater_leftover(&entry.file_name().to_string_lossy()) {
+                let path = entry.path();
+                let _ = std::fs::remove_dir_all(&path).or_else(|_| std::fs::remove_file(&path));
+            }
         }
     }
     if wipe && let Some(dir) = Settings::path().as_deref().and_then(Path::parent) {
@@ -288,6 +288,18 @@ pub fn uninstall() -> i32 {
         }
     }
     0
+}
+
+/// Whether a name beside the install folder is the updater's: its downloads
+/// (`.CubeType-updates`), and a staged update, old copies or locks (Rune's
+/// `beside`, `.CubeType.<what>`). Anything else there is left alone.
+fn updater_leftover(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    if name == ".cubetype-updates" || name == ".cubetype.install.lock" || name == ".cubetype.stage.lock" {
+        return true;
+    }
+    let Some(what) = name.strip_prefix(".cubetype.") else { return false };
+    ["ready-", "staging-", "old-", "failed-", "repair-"].iter().any(|p| what.starts_with(p))
 }
 
 /// Asks a running CubeType (another process than this one) to quit, closing
@@ -351,4 +363,19 @@ fn deleter(exe: &Path) -> Option<std::process::Command> {
         .current_dir(std::env::temp_dir())
         .creation_flags(CREATE_NO_WINDOW);
     Some(command)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::updater_leftover;
+
+    #[test]
+    fn uninstall_takes_only_the_updaters_files() {
+        for name in [".CubeType-updates", ".CubeType.ready-ab12-40-1", ".CubeType.old-40", ".cubetype.staging-40-2", ".CubeType.install.lock"] {
+            assert!(updater_leftover(name), "{name}");
+        }
+        for name in ["CubeType", ".CubeType.backup", ".CubeType.readme", "Other", ".CubeTypeX.old-1"] {
+            assert!(!updater_leftover(name), "{name}");
+        }
+    }
 }
