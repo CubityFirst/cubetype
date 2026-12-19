@@ -226,7 +226,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             countdown_slider(s, &m),
             &m,
         ));
-    let content = col()
+    let mut content = col()
         .key("content")
         .w_full()
         .grow(1.0)
@@ -234,10 +234,11 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .px(28.0)
         .pt(4.0)
         .pb(22.0)
-        .child(col().w_full().gap(24.0).child(general).child(typing))
-        // The message sits at the bottom, however tall the rows above are.
-        .child(el().grow(1.0).min_h(16.0))
-        .child(message_row(s, &m));
+        .child(col().w_full().gap(24.0).child(general).child(typing));
+    // A problem, when there is one, at the bottom.
+    if let Some(message) = message_row(s, &m) {
+        content = content.child(el().grow(1.0).min_h(12.0)).child(message);
+    }
     col().key("root").w_full().h_full().fill(m.bg).child(titlebar).child(content)
 }
 
@@ -392,14 +393,10 @@ fn countdown_slider(s: &State, m: &Mono) -> El {
         .child(el().w(30.0).child(text(format!("{n} s")).key("countdown/value").font(LABEL).color(m.text)))
 }
 
-/// The latest problem, or how saving works when there isn't one.
-fn message_row(s: &State, m: &Mono) -> El {
-    let (message, color) = match (&s.error, &s.hotkey_problem) {
-        (Some(e), _) | (None, Some(e)) => (e.clone(), m.text),
-        (None, None) if s.recording => ("Press the keys for the hotkey, or Esc to cancel.".to_owned(), m.dim),
-        (None, None) => ("Changes are saved as you make them. Esc stops typing.".to_owned(), m.dim),
-    };
-    row().key("message").items_center().min_h(20.0).child(text(message).key("message/text").w_full().wrap().font(BODY).color(color))
+/// Why the hotkey can't be used, or the settings couldn't be read or saved.
+fn message_row(s: &State, m: &Mono) -> Option<El> {
+    let message = s.error.as_ref().or(s.hotkey_problem.as_ref())?;
+    Some(row().key("message").items_center().min_h(20.0).child(text(message.clone()).key("message/text").w_full().wrap().font(BODY).color(m.text)))
 }
 
 // Keypulse's controls.

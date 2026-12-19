@@ -45,8 +45,11 @@ to put anywhere and run. The settings window is the same file run as
 `cubetype --settings`, drawn with [Rune](https://github.com/anomalyco/rune)
 in keypulse's look, so the tray itself stays small while it's closed. Rune
 needs a newer Rust than some machines have, so `rust-toolchain.toml` pins
-the version it's built with. Debug builds can draw the window headlessly,
-e.g. `cubetype --settings --snap out.png --scene recording --settle` (scenes:
+the version it's built with. Only the parts of Rune the window uses are
+built in, and text goes through Windows' own DirectWrite, which keeps the
+.exe about half the size. Built with `--features tooling`, it can draw the
+window headlessly, e.g. `cargo run --features tooling -- --settings --snap
+out.png --scene recording --settle` (scenes:
 `recording`, `hotkey-taken`, `not-installed`; `--theme light` for light mode). The icon in the .exe is
 drawn by `build.rs` from the same code as the tray icon (`src/icon.rs`).
 

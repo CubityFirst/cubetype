@@ -10,23 +10,23 @@ repository = "https://github.com/CubityFirst/cubetype"
 # settings window without opening it. Off by default, as it's most of Rune's
 # size.
 tooling = ["rune/devtools"]
-# PROBE
-default = ["a11y", "cpuboot", "uber", "inter"]
-a11y = ["rune/accessibility"]
-cpuboot = ["rune/cpu-boot"]
-uber = ["rune/uber-shaders"]
-inter = ["rune/embedded-sans"]
-systext = ["rune/text-system"]
 
 [dependencies]
 # The settings window. Rune is pre-release: pin a `dev` revision and bump it
 # deliberately (keypulse is on the same one). Only what the window uses:
 # - accessibility: screen readers, through UI Automation
 # - cpu-boot: paints before the GPU's ready, and without one (VMs, RDP)
-# - embedded-sans: Inter
 # - text-edit: the hotkey field
+# - text-system: Windows' own text (DirectWrite, Segoe UI) rather than Rune's
+#   cross-platform text stack and bundled Inter, which is ~5 MB more
 # - uber-shaders: rounded corners and borders on the GPU
-rune = { git = "https://github.com/anomalyco/rune", rev = "5ddf09951a2c828fb33f9e4dab145f8a708a73ad", default-features = false, features = ["text-edit"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "5ddf09951a2c828fb33f9e4dab145f8a708a73ad", default-features = false, features = [
+    "accessibility",
+    "cpu-boot",
+    "text-edit",
+    "text-system",
+    "uber-shaders",
+] }
 serde = { version = "1.0.229", features = ["derive"] }
 toml = "1.1.6"
 windows = { version = "0.62", features = ["Win32_System_Com", "Win32_UI_Shell"] }
@@ -42,8 +42,3 @@ strip = true
 opt-level = "s"
 codegen-units = 1
 panic = "abort"
-
-[profile.probe]
-inherits = "release"
-lto = "thin"
-codegen-units = 16
